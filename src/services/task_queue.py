@@ -71,10 +71,23 @@ class TaskInfo:
     completed_at: Optional[datetime] = None
     original_query: Optional[str] = None
     selection_source: Optional[str] = None
+    task_type: str = "analysis"
+    action_id: Optional[str] = None
+    subject: Optional[str] = None
+    run_id: Optional[str] = None
+    caller: Optional[str] = None
+
+    def _public_result(self) -> Optional[Dict[str, Any]]:
+        """Return result payloads that are safe to expose in task events."""
+        if self.status != TaskStatus.COMPLETED:
+            return None
+        if self.task_type == "plugin" or self.report_type == "plugin" or self.action_id:
+            return self.result
+        return None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert task info into an API-friendly dictionary."""
-        return {
+        payload = {
             "task_id": self.task_id,
             "stock_code": self.stock_code,
             "stock_name": self.stock_name,
@@ -88,7 +101,16 @@ class TaskInfo:
             "error": self.error,
             "original_query": self.original_query,
             "selection_source": self.selection_source,
+            "task_type": self.task_type,
+            "action_id": self.action_id,
+            "subject": self.subject,
+            "run_id": self.run_id,
+            "caller": self.caller,
         }
+        result = self._public_result()
+        if result is not None:
+            payload["result"] = result
+        return payload
     
     def copy(self) -> 'TaskInfo':
         """Create a shallow copy of the task information."""
@@ -107,6 +129,11 @@ class TaskInfo:
             completed_at=self.completed_at,
             original_query=self.original_query,
             selection_source=self.selection_source,
+            task_type=self.task_type,
+            action_id=self.action_id,
+            subject=self.subject,
+            run_id=self.run_id,
+            caller=self.caller,
         )
 
 
@@ -418,6 +445,11 @@ class AnalysisTaskQueue:
         stock_name: Optional[str] = None,
         report_type: str = "detailed",
         message: Optional[str] = "任务已加入队列",
+        task_type: str = "background",
+        action_id: Optional[str] = None,
+        subject: Optional[str] = None,
+        run_id: Optional[str] = None,
+        caller: Optional[str] = None,
     ) -> TaskInfo:
         """
         Submit a generic background callable with task lifecycle tracking.
@@ -433,6 +465,11 @@ class AnalysisTaskQueue:
             status=TaskStatus.PENDING,
             message=message,
             report_type=report_type,
+            task_type=task_type,
+            action_id=action_id,
+            subject=subject,
+            run_id=run_id,
+            caller=caller,
         )
 
         with self._data_lock:

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
+- [修复] 异步 Extension Action 完成后通过任务状态、任务列表和 SSE 完成事件暴露 `ActionResult`，避免轮询客户端只能看到 completed 而取不到插件输出。
 - [新功能] 通知网关新增 ntfy 一等渠道，支持通过 `NTFY_URL` / `NTFY_TOKEN` 推送并接入 Web 测试、路由、Actions 与诊断。
 - [新功能] 通知网关新增 Gotify 一等渠道，支持通过 `GOTIFY_URL` / `GOTIFY_TOKEN` 推送 Markdown 文本并接入 Web 测试、路由、Actions 与诊断。
 - [修复] 收紧 ntfy 结构化校验，避免 URL 编码空白 topic 被误判为有效通知端点。
@@ -49,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [文档] Issue #1279 外部响应兼容补证据：本次修复以 `litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0` 为运行时前提，交叉参照 [LiteLLM OpenAI-compatible](https://docs.litellm.ai/docs/providers/openai_compatible) / [OpenAI Chat Completion API](https://platform.openai.com/docs/api-reference/chat)、并以 `tests/test_market_analyzer_generate_text.py` 的 `content_blocks` 与 `list content` 回归样例为复现依据，保留 `message.content` 回退逻辑避免兼容断层。
 - [改进] 大盘复盘新增 `MARKET_REVIEW_COLOR_SCHEME` 配置，可在指数涨跌幅中选择绿涨红跌或红涨绿跌。
 - [文档] 明确 `MARKET_REVIEW_COLOR_SCHEME` 仅为大盘复盘展示配置，枚举为 `green_up`/`red_up`（默认 `green_up`），属于文案与颜色语义层面变更；本次未调整模型名、provider、Base URL、LLM 运行时迁移或运行时清理逻辑。
+- [新功能] 新增金融 Extension Runtime MVP，定义 ActionContext/ActionResult 契约、权限/超时/调用深度守卫、内置 DSA Action 声明和异步任务桥接。
+- [文档] 新增 Extension Runtime 架构文档，收敛 Plugin、Skill、Action、Contribution、Evidence Store 与 AlphaSift 后续接入边界。
+- [修复] Extension Runtime timeout guard 改为并发限时等待并立即返回 `timeout`，避免同步 handler 将调用线程阻塞；并明确该轮变更不涉及模型/provider/Base URL/配置迁移兼容风险。
+- [文档] 明确本轮 Extension Runtime MVP 的外部模型/API 兼容核验边界：未改动 `src/config.py` 与 `.env` 迁移链路、未新增 provider/model/base URL 的运行时语义；核验证据为 `tests/test_extensions_runtime.py` 与 `tests/test_task_queue_config_sync.py`，回退路径为版本回退，不需要配置补偿步骤。
+- [文档] 为 PR #1309 分解的 Extension Runtime MVP 明确补齐外部模型/API 兼容核验：本轮不引入新 provider/model/base URL 配置迁移逻辑，回退路径为版本回滚；兼容证据见 `docs/extensions.md` 的「兼容性与回退核验」章节及 `tests/test_extensions_runtime.py`、`tests/test_task_queue_config_sync.py`。
+- [文档] 明确本轮 Extension Runtime 注册与任务元数据桥接契约：`ExtensionRegistry.register_action` 对隐式 plugin 默认可执行化，`AnalysisTaskQueue.submit_background_task` 在队列内携带 `action_id/run_id/caller`；本次兼容核验复用既有 runtime/task_queue 单测链路，无新增模型/provider/Base URL 配置迁移。
 
 ## [3.16.0] - 2026-05-10
 

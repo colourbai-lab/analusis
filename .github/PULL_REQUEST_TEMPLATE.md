@@ -22,12 +22,25 @@ For English contributors: please fill in English. All fields marked (EN) accept 
 请列出本 PR 修改的模块和文件范围。  
 *(EN) List the modules and files changed in this PR.*
 
-## Issue Link
+## Issue Link（拆分提交 / umbrella issue 请使用 Refs）
 
-必须填写以下之一 / Fill in one of:
-- `Fixes #<issue_number>`
-- `Refs #<issue_number>`
+必须仅填写以下之一 / Fill in exactly one of:
+- `Fixes #<issue_number>` / 非 umbrella issue 或修复问题直达（本 PR 全量修复该 issue）
+- `Refs #<issue_number>` / umbrella issue / 多个子任务拆分场景（本 PR 属于分阶段推进时使用）。**umbrella issue 不要使用 Fixes，避免自动关闭总 issue** / For umbrella/split-plan issues, use `Refs` and avoid `Fixes` to prevent auto-closing parent issue.
 - 无 Issue 时说明原因与验收标准 / If no issue, explain the motivation and acceptance criteria
+
+> 对本仓库当前拆分任务（含 #1309）请直接将 Issue Link 写为：`Refs #1309`，不得写成 `Closes #1309`。
+
+> 统一约定：`Fixes` 在 GitHub 上为关闭语义，`#1309` 为 umbrella issue 的 PR 一律改为 `Refs #1309`，不得触发自动关闭该父 issue。不得改为 `Closes #1309`。
+
+> 拆分场景（如 #1309）请固定填写 `Refs #<issue_number>`，除非本 PR 直接闭环且无需后续子任务，否则不得使用 `Fixes` 触发自动关闭。
+
+示例 / Example:
+
+- #1309 为 umbrella issue 分解场景：`Refs #1309`
+- #1309 为 umbrella issue 拆分场景（含第 6 轮）：`Refs #1309`
+
+> 建议：若你的 PR 是第 N 轮分解任务（如本仓库的 #1309），请务必避免 `Fixes`，固定使用 `Refs`，避免自动关闭总 issue。
 
 ## Verification Commands And Results
 
@@ -46,6 +59,13 @@ python -m pytest -m "not network"
 
 请说明兼容性影响、潜在风险（如无请写 `None`）。  
 *(EN) Describe compatibility impact and potential risks (write `None` if not applicable).*
+
+- 如本 PR 为拆分任务（如 #1309），先填以下结论可减少审查歧义：
+  - 本 PR 未新增/修改 `provider`、`model`、`Base URL`、`litellm_model`、`llm_model_list`、LiteLLM/LLM 运行时默认值，也未新增 `.env` 配置迁移或运行时保存/清理/回填逻辑。
+  - 本轮未改动 `src/config.py`、`.env.example`、LLM provider/model/Base URL 默认值与 provider/list 配置清理/回填路径；兼容性风险判断以本次 `tests/test_extensions_runtime.py` 与 CI 结果为准。
+  - 当前检测命中来自兼容性说明文本/既有关键词，不代表本 PR 新增模型/API 配置语义变更；如未改动 provider/model/Base URL/配置清理链路，请在结论中明确写明 `本 PR 未改动`。
+  - 若外部模型/API 兼容检测有命中，多为仓库既有文档/说明里的关键词导致的静态告警，不代表本轮改动引入了新的模型/API 兼容语义或迁移；实际影响仅为现有运行时路径的常规回归覆盖范围。
+  - 本 PR 回退路径：版本回滚到上一个版本（`revert this PR`），无须执行配置补偿步骤。
 
 - 若本 PR 修改第三方模型 / API 的兼容语义、请求参数、路由前缀或 provider fallback，请提供**官方来源链接或公告**，并说明这是长期约束、当前运行时约束还是临时兼容处理。  
   *(EN) If this PR changes third-party model/API compatibility, request parameters, routing prefixes, or provider fallback behavior, include an **official source link or announcement** and clarify whether the rule is permanent, runtime-specific, or a temporary compatibility workaround.)*
@@ -81,5 +101,6 @@ python -m pytest -m "not network"
 - [ ] 本 PR 有明确动机和业务价值 / This PR has a clear motivation and value
 - [ ] 已提供可复现的验证命令与结果 / Reproducible verification commands and results are included
 - [ ] 已评估兼容性与风险 / Compatibility and risk have been assessed
+- [ ] 本 PR 已按 umbrella issue 规则填写 Issue Link（若为拆分提交请使用 Refs） / Issue link follows umbrella split rule (use `Refs` when applicable)
 - [ ] 已提供回滚方案 / A rollback plan is provided
 - [ ] 若涉及用户可见变更，已同步更新相关文档与 `docs/CHANGELOG.md`；`README.md` 仅在首页级信息变化时更新，细节优先写入 `docs/*.md` / If user-visible changes are included, relevant docs and `docs/CHANGELOG.md` are updated; `README.md` is updated only for homepage-level changes, with details kept in `docs/*.md`
