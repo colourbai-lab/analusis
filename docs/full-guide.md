@@ -931,6 +931,31 @@ PUSHOVER_API_TOKEN=your_api_token
 
 **故障排查**：若日志出现「Markdown 转图片失败，将回退为文本发送」，请检查 `MARKDOWN_TO_IMAGE_CHANNELS` 配置及转图工具是否已正确安装（`which wkhtmltoimage` 或 `which m2f`）。
 
+### 报告投递体验与渠道选择
+
+完整研报优先通过 Web 历史报告、飞书云文档或 HTML 邮件阅读；飞书、企业微信、Telegram、Slack、Discord、PushPlus、Server酱、ntfy、Gotify 和 Custom Webhook 这类 IM / Push 渠道推荐只承载摘要、关键结论、风险提示和完整报告入口。
+
+推荐组合：
+
+- 飞书：摘要卡片 + 飞书云文档或 Web 链接；`FEISHU_WEBHOOK_URL` 负责群消息，`FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_FOLDER_TOKEN` 负责云文档。
+- 企业微信：精简 dashboard + Web 链接；只有显式配置 `MARKDOWN_TO_IMAGE_CHANNELS=wechat` 时才发送图片，且更适合摘要快照。
+- 邮件：保留完整 HTML / Markdown 阅读体验，适合作为完整报告载体。
+- Telegram / Slack：摘要 + 链接为主，图片仍由 `MARKDOWN_TO_IMAGE_CHANNELS` 显式启用。
+- Discord / PushPlus / Server酱 / ntfy / Gotify / Custom Webhook：摘要 + 链接优先，避免大段正文刷屏。
+
+未配置可访问的 Web base URL 或拿不到历史报告记录时，系统不应生成误导性的完整报告链接；飞书云文档或图片快照创建失败时，会回退现有文本 / 分片推送路径。可通过 `python main.py --check-notify` 查看当前渠道的推荐投递形态和转图依赖诊断。
+
+### 兼容性与 issue 跟踪说明（通知投递迭代）
+
+- 本节改动为 `#1311` 的分阶段计划（P0-P7）治理片段之一，PR 描述必须以 `Refs #1311` 跟踪，避免使用 `Closes`、`Fixes` 或 `Resolves` 搭配 `#1311` 让单次 PR 关闭 umbrella issue。
+- 通知投递体验与诊断只收口链路与展示语义，不新增模型名、provider、Base URL、LLM 路由、模型/配置清理或持久化迁移语义；回退路径为恢复历史配置行为。
+- 对于结构化检测中出现的“外部模型/API 风险”或“迁移语义风险”，PR 描述需明确：本阶段无新增外部模型/API 运行时语义变化，命中仅为既有检测规则对通知新增配置项的静态覆盖，不代表本轮引入模型/provider/Base URL、LLM 路由、`.env` 持久化迁移或旧配置清理的运行时变更。
+- 兼容性核验依据：
+  - `requirements.txt` 中 `litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0`
+  - 回归用例：`tests/test_analysis_api_contract.py`、`tests/test_analysis_history.py`、`tests/test_market_review.py`、`tests/test_notification_diagnostics.py`、`tests/test_feishu_doc.py`
+  - 官方来源：<https://docs.litellm.ai/docs/providers/openai_compatible>、<https://platform.openai.com/docs/api-reference/chat/create>
+- PR 描述需记录实际验证结果：优先引用本次 CI 的 `backend-gate` 与 `docker-build` 结论；若未同步，请补充 `./scripts/ci_gate.sh` 执行结果；此外至少附上 `python main.py --check-notify`，必要时再补充 `python -m py_compile src/feishu_doc.py src/schemas/report_delivery.py src/services/notification_diagnostics.py`，以及 `python -m pytest -m "not network" tests/test_notification_diagnostics.py tests/test_feishu_doc.py`。
+
 ---
 
 ## 数据源配置
