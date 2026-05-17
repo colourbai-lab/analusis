@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [文档] 新增小白客户端安装与配置指南，说明桌面客户端下载、基础模型配置、新闻源配置和常见问题。
 - [新功能] Web 首页个股分析支持选择策略。
 - [新功能] 新增热点题材、事件驱动、成长质量和预期重估策略。
+- [新功能] 新增 `STOCK_LIST_FETCH_API`，支持从 HTTP(S) 获取远程股票列表，并在失败或为空时回退到 `STOCK_LIST`。
+- [修复] `STOCK_LIST_FETCH_API` 在重定向前校验目标地址，阻断 loopback、link-local 与云元数据地址，同时保留可访问的内网目标。
+- [修复] `STOCK_LIST_FETCH_API` 远程拉取不复用 `HTTP_PROXY` / `HTTPS_PROXY`，确保元数据与私有网关目标不会被代理路径绕过验证。
 
 ## [3.17.1] - 2026-05-16
 
@@ -62,7 +65,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - fix: Cool down unavailable optional fetchers, reduce noisy Longbridge/Pytdx retries, and downgrade buy advice when capital flow data is missing.
 - fix: Handle OpenAI-compatible `content_blocks`, normalize strategy price fields, and recover market review scrolling/history behavior.
 - docs/tests: Update notification, alert, desktop packaging, README/guide, and governance docs; add focused regression coverage for the new release paths.
-
 ## [3.16.0] - 2026-05-10
 
 ### 发布亮点

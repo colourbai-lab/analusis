@@ -10,13 +10,19 @@ A股自选股智能分析系统 - 配置管理模块
 3. 提供类型安全的配置访问接口
 """
 
+import ipaddress
+import http.client
 import json
 import logging
 import os
 import re
+import socket
+import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 from dotenv import load_dotenv, dotenv_values
 from dataclasses import dataclass, field
 
@@ -34,6 +40,34 @@ from src.notification_noise import (
 from src.llm import generation_params as llm_generation_params
 
 logger = logging.getLogger(__name__)
+
+_STOCK_LIST_FETCH_BLOCKED_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "localhost",
+        "metadata.google.internal",
+        "100.100.100.200",
+        "fd00:ec2::254",
+    }
+)
+_STOCK_LIST_FETCH_BLOCKED_IPS = frozenset(
+    ipaddress.ip_address(value)
+    for value in (
+        "169.254.169.254",
+        "100.100.100.200",
+        "fd00:ec2::254",
+    )
+)
+_STOCK_LIST_FETCH_MAX_REDIRECTS = 5
+_STOCK_LIST_FETCH_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+_STOCK_LIST_FETCH_DNS_LOCK = threading.Lock()
+
+
+class _StockListNoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep redirects visible so each target can be validated before fetching."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 @dataclass
@@ -210,6 +244,287 @@ def resolve_news_window_days(news_max_age_days: int, news_strategy_profile: Opti
     profile = normalize_news_strategy_profile(news_strategy_profile)
     profile_days = NEWS_STRATEGY_WINDOWS.get(profile, NEWS_STRATEGY_WINDOWS["short"])
     return max(1, min(max(1, int(news_max_age_days)), profile_days))
+
+
+def _normalize_stock_list_values(values: Any) -> List[str]:
+    """Normalize supported stock-list payload shapes into canonical codes."""
+    if values is None:
+        return []
+
+    if isinstance(values, dict):
+        values = values.get("stocks") or values.get("stock_list") or values.get("codes")
+
+    if isinstance(values, str):
+        raw_items = re.split(r"[\s,;，；]+", values)
+    elif isinstance(values, int) and not isinstance(values, bool):
+        raw_items = [values]
+    elif isinstance(values, (list, tuple, set)):
+        raw_items = values
+    else:
+        return []
+
+    normalized: List[str] = []
+    seen = set()
+    for item in raw_items:
+        if isinstance(item, dict):
+            item = item.get("code") or item.get("symbol") or item.get("stock_code")
+        code = str(item or "").strip().upper()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        normalized.append(code)
+    return normalized
+
+
+def _parse_stock_list_payload(payload: str) -> List[str]:
+    """Parse remote stock-list response as JSON first, then text."""
+    text = (payload or "").strip()
+    if not text:
+        return []
+
+    try:
+        return _normalize_stock_list_values(json.loads(text))
+    except json.JSONDecodeError:
+        return _normalize_stock_list_values(text)
+
+
+def _is_blocked_stock_list_fetch_ip(ip_address: Any) -> bool:
+    candidates = [ip_address]
+    mapped_ipv4 = getattr(ip_address, "ipv4_mapped", None)
+    if mapped_ipv4 is not None:
+        candidates.append(mapped_ipv4)
+    return any(
+        candidate.is_link_local
+        or candidate.is_loopback
+        or candidate.is_unspecified
+        or candidate in _STOCK_LIST_FETCH_BLOCKED_IPS
+        for candidate in candidates
+    )
+
+
+def _resolve_stock_list_fetch_hosts(parsed) -> Tuple[str, ...]:
+    """Resolve hostnames into validated target IP addresses."""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return ()
+
+    if host in _STOCK_LIST_FETCH_BLOCKED_HOSTS:
+        return ()
+
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None:
+        return () if _is_blocked_stock_list_fetch_ip(address) else (str(address),)
+
+    try:
+        resolved = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return ()
+
+    resolved_hosts: List[str] = []
+    for item in resolved:
+        sockaddr = item[4]
+        if not sockaddr:
+            continue
+        resolved_host = str(sockaddr[0]).split("%", 1)[0]
+        if resolved_host in resolved_hosts:
+            continue
+        try:
+            resolved_address = ipaddress.ip_address(resolved_host)
+        except ValueError:
+            return ()
+        if _is_blocked_stock_list_fetch_ip(resolved_address):
+            return ()
+        resolved_hosts.append(resolved_host)
+
+    return tuple(resolved_hosts)
+
+
+def _is_http_stock_list_fetch_url(parsed) -> bool:
+    scheme = (parsed.scheme or "").lower()
+    return scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _has_valid_stock_list_fetch_port(parsed) -> bool:
+    try:
+        parsed.port
+    except ValueError:
+        return False
+    return True
+
+
+def _get_stock_list_fetch_request_port(parsed) -> int:
+    try:
+        request_port = parsed.port
+    except ValueError as exc:
+        raise urllib.error.URLError("STOCK_LIST_FETCH_API 端口无效") from exc
+    if request_port is None:
+        request_port = 443 if (parsed.scheme or "").lower() == "https" else 80
+    return request_port
+
+
+def _is_safe_stock_list_fetch_url(parsed) -> bool:
+    """Block known metadata endpoints before fetching remote watchlists."""
+    if not (parsed.hostname or "").strip():
+        return True
+    return bool(_resolve_stock_list_fetch_hosts(parsed))
+
+
+def _is_valid_stock_list_fetch_target(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return False
+    return (
+        _is_http_stock_list_fetch_url(parsed)
+        and _has_valid_stock_list_fetch_port(parsed)
+        and _is_safe_stock_list_fetch_url(parsed)
+    )
+
+
+def _open_stock_list_fetch_request(request, *, timeout_seconds: float):
+    """Open a stock-list request, validating every redirect before following it."""
+    # Disable environment proxies for this fetch path to ensure URL/path validation
+    # applies to the real target and cannot be bypassed by HTTP_PROXY / HTTPS_PROXY.
+    opener = urllib.request.build_opener(
+        _StockListNoRedirectHandler,
+        urllib.request.ProxyHandler({}),
+    )
+    current_request = request
+
+    for redirect_count in range(_STOCK_LIST_FETCH_MAX_REDIRECTS + 1):
+        parsed = urlparse(current_request.full_url)
+        resolved_hosts = _resolve_stock_list_fetch_hosts(parsed)
+        if not resolved_hosts:
+            raise urllib.error.URLError("STOCK_LIST_FETCH_API 指向受限的元数据地址，已阻断")
+
+        request_host = (parsed.hostname or "").strip().lower().rstrip(".")
+        request_port = _get_stock_list_fetch_request_port(parsed)
+
+        with _STOCK_LIST_FETCH_DNS_LOCK:
+            original_getaddrinfo = socket.getaddrinfo
+
+            def _getaddrinfo(hostname, port, family=0, type=0, proto=0, flags=0):
+                normalized_hostname = (hostname or "").strip().lower().rstrip(".")
+                if normalized_hostname == request_host:
+                    resolved_port = int(port if port is not None else request_port)
+                    entries = []
+                    for resolved_host in resolved_hosts:
+                        resolved_address = ipaddress.ip_address(resolved_host)
+                        if resolved_address.version == 4:
+                            entries.append(
+                                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (resolved_host, resolved_port))
+                            )
+                        else:
+                            entries.append(
+                                (
+                                    socket.AF_INET6,
+                                    socket.SOCK_STREAM,
+                                    socket.IPPROTO_TCP,
+                                    "",
+                                    (resolved_host, resolved_port, 0, 0),
+                                )
+                            )
+
+                    if family:
+                        entries = [entry for entry in entries if entry[0] == family]
+                    if type:
+                        entries = [entry for entry in entries if entry[1] == type]
+                    if proto:
+                        entries = [entry for entry in entries if entry[2] == proto]
+                    if not entries:
+                        raise socket.gaierror("STOCK_LIST_FETCH_API 无可用解析地址")
+                    return entries
+
+                return original_getaddrinfo(hostname, port, family=family, type=type, proto=proto, flags=flags)
+
+            socket.getaddrinfo = _getaddrinfo
+            try:
+                response = opener.open(current_request, timeout=timeout_seconds)
+                return response
+            except urllib.error.HTTPError as exc:
+                if exc.code not in _STOCK_LIST_FETCH_REDIRECT_STATUS_CODES:
+                    raise
+                if redirect_count >= _STOCK_LIST_FETCH_MAX_REDIRECTS:
+                    raise urllib.error.URLError("STOCK_LIST_FETCH_API 重定向次数过多") from exc
+
+                location = exc.headers.get("Location") if exc.headers else None
+                if not location:
+                    raise urllib.error.URLError("STOCK_LIST_FETCH_API 重定向缺少 Location") from exc
+
+                next_url = urljoin(current_request.full_url, location)
+                if not _is_valid_stock_list_fetch_target(next_url):
+                    raise urllib.error.URLError("STOCK_LIST_FETCH_API 重定向到受限地址") from exc
+
+                current_request = urllib.request.Request(
+                    next_url,
+                    headers=dict(current_request.header_items()),
+                    method="GET",
+                )
+            finally:
+                socket.getaddrinfo = original_getaddrinfo
+
+    raise urllib.error.URLError("STOCK_LIST_FETCH_API 重定向次数过多")
+
+
+def _fetch_stock_list_from_api(url: Optional[str], *, timeout_seconds: float = 5.0) -> List[str]:
+    """Fetch a remote watchlist from an HTTP(S) endpoint with safe fallback semantics."""
+    value = (url or "").strip()
+    if not value:
+        return []
+
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        logger.warning("STOCK_LIST_FETCH_API 不是有效的 HTTP(S) URL，已忽略")
+        return []
+    if not _is_http_stock_list_fetch_url(parsed):
+        logger.warning("STOCK_LIST_FETCH_API 不是有效的 HTTP(S) URL，已忽略")
+        return []
+    if not _has_valid_stock_list_fetch_port(parsed):
+        logger.warning("STOCK_LIST_FETCH_API 不是有效的 HTTP(S) URL，已忽略")
+        return []
+    if not _is_safe_stock_list_fetch_url(parsed):
+        logger.warning("STOCK_LIST_FETCH_API 指向受限的元数据地址，已忽略")
+        return []
+
+    try:
+        request = urllib.request.Request(
+            value,
+            headers={"User-Agent": "daily-stock-analysis/stock-list-fetch"},
+            method="GET",
+        )
+        with _open_stock_list_fetch_request(request, timeout_seconds=timeout_seconds) as response:
+            final_url = response.geturl() if hasattr(response, "geturl") else value
+            try:
+                final_parsed = urlparse(final_url or value)
+            except ValueError:
+                logger.warning("STOCK_LIST_FETCH_API 重定向到无效的 HTTP(S) URL，已忽略")
+                return []
+            if not _is_http_stock_list_fetch_url(final_parsed):
+                logger.warning("STOCK_LIST_FETCH_API 重定向到无效的 HTTP(S) URL，已忽略")
+                return []
+            if not _is_safe_stock_list_fetch_url(final_parsed):
+                logger.warning("STOCK_LIST_FETCH_API 重定向到受限的元数据地址，已忽略")
+                return []
+            charset = response.headers.get_content_charset() or "utf-8"
+            payload = response.read(1024 * 1024 + 1)
+        if len(payload) > 1024 * 1024:
+            logger.warning("STOCK_LIST_FETCH_API 响应超过 1MB，已忽略")
+            return []
+        return _parse_stock_list_payload(payload.decode(charset, errors="replace"))
+    except (
+        OSError,
+        urllib.error.URLError,
+        UnicodeDecodeError,
+        LookupError,
+        http.client.IncompleteRead,
+        http.client.HTTPException,
+    ) as exc:
+        logger.warning("STOCK_LIST_FETCH_API 拉取失败，回退本地 STOCK_LIST: %s", exc)
+        return []
 
 
 def canonicalize_llm_channel_protocol(value: Optional[str]) -> str:
@@ -507,6 +822,7 @@ def setup_env(override: bool = False):
     else:
         env_path = Path(__file__).parent.parent / '.env'
     load_dotenv(dotenv_path=env_path, override=override)
+    Config._remember_dotenv_loaded_runtime_env_values(env_path)
 
 
 @dataclass
@@ -522,6 +838,7 @@ class Config:
     
     # === 自选股配置 ===
     stock_list: List[str] = field(default_factory=list)
+    stock_list_fetch_api: Optional[str] = None
 
     # === 飞书云文档配置 ===
     feishu_app_id: Optional[str] = None
@@ -890,6 +1207,7 @@ class Config:
     _WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS = frozenset(
         {
             "STOCK_LIST",
+            "STOCK_LIST_FETCH_API",
             "RUN_IMMEDIATELY",
             "SCHEDULE_ENABLED",
             "SCHEDULE_TIME",
@@ -898,7 +1216,9 @@ class Config:
     )
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
     _BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
+    _BOOTSTRAP_RUNTIME_ENV_OVERRIDE_VALUES = {}
     _BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
+    _DOTENV_LOADED_RUNTIME_ENV_VALUES = {}
 
     def __post_init__(self) -> None:
         _log = logging.getLogger(__name__)
@@ -1008,11 +1328,13 @@ class Config:
             default='',
             prefer_env_file=True,
         )
-        stock_list = [
-            (c or "").strip().upper()
-            for c in stock_list_str.split(',')
-            if (c or "").strip()
-        ]
+        stock_list_fetch_api = cls._resolve_env_value(
+            'STOCK_LIST_FETCH_API',
+            default='',
+            prefer_env_file=True,
+        )
+        fetched_stock_list = _fetch_stock_list_from_api(stock_list_fetch_api)
+        stock_list = fetched_stock_list or _normalize_stock_list_values(stock_list_str)
         
         # 如果没有配置，使用默认的示例股票
         if not stock_list:
@@ -1286,6 +1608,7 @@ class Config:
 
         return cls(
             stock_list=stock_list,
+            stock_list_fetch_api=stock_list_fetch_api or None,
             feishu_app_id=os.getenv('FEISHU_APP_ID'),
             feishu_app_secret=os.getenv('FEISHU_APP_SECRET'),
             feishu_folder_token=os.getenv('FEISHU_FOLDER_TOKEN'),
@@ -1935,8 +2258,7 @@ class Config:
     @classmethod
     def _get_env_file_value(cls, key: str) -> Optional[str]:
         """Read one config key directly from the active `.env` file."""
-        env_file = os.getenv("ENV_FILE")
-        env_path = Path(env_file) if env_file else (Path(__file__).parent.parent / ".env")
+        env_path = cls._get_active_env_path()
         if not env_path.exists():
             return None
 
@@ -1957,6 +2279,49 @@ class Config:
         return str(value)
 
     @classmethod
+    def _get_active_env_path(cls) -> Path:
+        env_file = os.getenv("ENV_FILE")
+        return Path(env_file) if env_file else (Path(__file__).parent.parent / ".env")
+
+    @classmethod
+    def _remember_dotenv_loaded_runtime_env_values(cls, env_path: Path) -> None:
+        """Track runtime keys whose current ``os.environ`` value came from dotenv."""
+        if not env_path.exists():
+            return
+
+        try:
+            env_values = dotenv_values(env_path)
+        except Exception as exc:  # pragma: no cover - defensive branch
+            logging.getLogger(__name__).warning(
+                "Failed to read %s after dotenv load: %s",
+                env_path,
+                exc,
+            )
+            return
+
+        env_path_key = str(env_path)
+        tracked_values = dict(cls._DOTENV_LOADED_RUNTIME_ENV_VALUES)
+        for key in cls._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS:
+            raw_file_value = env_values.get(key)
+            if raw_file_value is None:
+                continue
+
+            file_value = str(raw_file_value)
+            if os.environ.get(key) == file_value:
+                tracked_values[key] = (env_path_key, file_value)
+
+        cls._DOTENV_LOADED_RUNTIME_ENV_VALUES = tracked_values
+
+    @classmethod
+    def _is_dotenv_loaded_runtime_env_value(cls, key: str, env_value: str) -> bool:
+        loaded_value = cls._DOTENV_LOADED_RUNTIME_ENV_VALUES.get(key)
+        if loaded_value is None:
+            return False
+
+        env_path_key, loaded_env_value = loaded_value
+        return env_path_key == str(cls._get_active_env_path()) and loaded_env_value == env_value
+
+    @classmethod
     def _resolve_env_value(
         cls,
         key: str,
@@ -1970,7 +2335,40 @@ class Config:
 
         should_prefer_file = prefer_env_file or key in cls._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS
         if should_prefer_file and file_value is not None:
-            if env_value is not None and cls._has_bootstrap_runtime_env_override(key):
+            if key == "STOCK_LIST_FETCH_API":
+                runtime_override = cls._get_bootstrap_runtime_env_override_value(key)
+                if runtime_override is not None:
+                    return runtime_override
+            elif env_value is not None and cls._has_bootstrap_runtime_env_override(key):
+                return env_value
+            return file_value
+        if env_value is not None:
+            return env_value
+        if file_value is not None:
+            return file_value
+        return default
+
+    @classmethod
+    def _resolve_env_value_from_env_values(
+        cls,
+        key: str,
+        env_values: Optional[Dict[str, Any]],
+        *,
+        default: Optional[str] = None,
+        prefer_env_file: bool = False,
+    ) -> Optional[str]:
+        """Resolve one env value using an already parsed `.env` mapping."""
+        env_value = os.getenv(key)
+        raw_file_value = env_values.get(key) if env_values is not None else None
+        file_value = None if raw_file_value is None else str(raw_file_value)
+
+        should_prefer_file = prefer_env_file or key in cls._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS
+        if should_prefer_file and file_value is not None:
+            if key == "STOCK_LIST_FETCH_API":
+                runtime_override = cls._get_bootstrap_runtime_env_override_value(key)
+                if runtime_override is not None:
+                    return runtime_override
+            elif env_value is not None and cls._has_bootstrap_runtime_env_override(key):
                 return env_value
             return file_value
         if env_value is not None:
@@ -1999,21 +2397,29 @@ class Config:
         if cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED:
             return
 
-        explicit_overrides = set()
+        explicit_overrides: Dict[str, str] = {}
         present_keys = set()
         for key in cls._WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS:
             env_value = os.environ.get(key)
             if env_value is None:
                 continue
+            if cls._is_dotenv_loaded_runtime_env_value(key, env_value):
+                continue
 
             present_keys.add(key)
             file_value = cls._get_env_file_value(key)
             if file_value is None or env_value != file_value:
-                explicit_overrides.add(key)
+                explicit_overrides[key] = env_value
 
-        cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset(explicit_overrides)
+        cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset(explicit_overrides.keys())
+        cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDE_VALUES = dict(explicit_overrides)
         cls._BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset(present_keys)
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = True
+
+    @classmethod
+    def _get_bootstrap_runtime_env_override_value(cls, key: str) -> Optional[str]:
+        cls._capture_bootstrap_runtime_env_overrides()
+        return cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDE_VALUES.get(key)
 
     @classmethod
     def _has_bootstrap_runtime_env_override(cls, key: str) -> bool:
@@ -2159,6 +2565,7 @@ class Config:
         cls._instance = None
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES_CAPTURED = False
         cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDES = frozenset()
+        cls._BOOTSTRAP_RUNTIME_ENV_OVERRIDE_VALUES = {}
         cls._BOOTSTRAP_RUNTIME_ENV_PRESENT_KEYS = frozenset()
 
     def has_searxng_enabled(self) -> bool:
@@ -2214,26 +2621,37 @@ class Config:
         # 也能获取到最新的股票列表配置
         env_file = os.getenv("ENV_FILE")
         env_path = Path(env_file) if env_file else (Path(__file__).parent.parent / '.env')
-        stock_list_str = ''
+        env_values: Optional[Dict[str, Any]] = None
         if env_path.exists():
             # 直接从 .env 文件读取最新的配置
             env_values = dotenv_values(env_path)
-            stock_list_str = (env_values.get('STOCK_LIST') or '').strip()
 
-        # 如果 .env 文件不存在或未配置，才尝试从系统环境变量读取
-        if not stock_list_str:
-            stock_list_str = os.getenv('STOCK_LIST', '')
+        stock_list_str = (
+            self._resolve_env_value_from_env_values(
+                'STOCK_LIST',
+                env_values,
+                default='',
+                prefer_env_file=True,
+            )
+            or ''
+        ).strip()
+        stock_list_fetch_api = (
+            self._resolve_env_value_from_env_values(
+                'STOCK_LIST_FETCH_API',
+                env_values,
+                default='',
+                prefer_env_file=True,
+            )
+            or ''
+        ).strip()
 
-        stock_list = [
-            (c or "").strip().upper()
-            for c in stock_list_str.split(',')
-            if (c or "").strip()
-        ]
+        stock_list = _fetch_stock_list_from_api(stock_list_fetch_api) or _normalize_stock_list_values(stock_list_str)
 
         if not stock_list:
             stock_list = ['000001']
 
         self.stock_list = stock_list
+        self.stock_list_fetch_api = stock_list_fetch_api or None
     
     def validate_structured(self) -> List[ConfigIssue]:
         """Return structured validation issues with severity levels.

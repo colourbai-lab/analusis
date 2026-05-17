@@ -2,16 +2,71 @@
 """Tests for backward-compatible config env aliases and TickFlow loading."""
 
 import os
+from http.client import IncompleteRead
+import socket
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
 from pathlib import Path
 from unittest.mock import patch
 
 from src.config import Config, setup_env
 
 
+class _FakeHeaders:
+    def __init__(self, charset: str = "utf-8"):
+        self._charset = charset
+
+    def get_content_charset(self) -> str:
+        return self._charset
+
+
+class _FakeUrlopenResponse:
+    def __init__(self, payload: str, charset: str = "utf-8", final_url=None):
+        self._payload = payload.encode("utf-8")
+        self._final_url = final_url
+        self.read_called = False
+        self.headers = _FakeHeaders(charset)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, _size: int = -1) -> bytes:
+        self.read_called = True
+        return self._payload
+
+    def geturl(self):
+        return self._final_url
+
+
+def _safe_stock_list_fetch_getaddrinfo(_host, port, *_args, **_kwargs):
+    resolved_port = 443 if port is None else port
+    return [
+        (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("93.184.216.34", resolved_port),
+        )
+    ]
+
+
 class ConfigEnvCompatibilityTestCase(unittest.TestCase):
+    def setUp(self):
+        self._getaddrinfo_patcher = patch(
+            "src.config.socket.getaddrinfo",
+            side_effect=_safe_stock_list_fetch_getaddrinfo,
+        )
+        self.mock_getaddrinfo = self._getaddrinfo_patcher.start()
+
     def tearDown(self):
+        self._getaddrinfo_patcher.stop()
         Config.reset_instance()
 
     @patch("src.config.setup_env")
@@ -382,6 +437,117 @@ class ConfigEnvCompatibilityTestCase(unittest.TestCase):
         self.assertTrue(config.run_immediately)
         self.assertFalse(config.schedule_run_immediately)
 
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_runtime_fetch_api_override_survives_setup_env_override_reload(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+    ) -> None:
+        runtime_fetch_api = "https://runtime.example.com/stocks.json"
+        file_fetch_api = "https://file.example.com/stocks.json"
+        updated_file_fetch_api = "https://updated.example.com/stocks.json"
+
+        def fake_urlopen(request, timeout_seconds):
+            self.assertEqual(request.full_url, runtime_fetch_api)
+            return _FakeUrlopenResponse('["300750"]')
+
+        mock_urlopen.side_effect = fake_urlopen
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env_path = Path(temp_dir) / ".env"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "STOCK_LIST=600519",
+                        f"STOCK_LIST_FETCH_API={file_fetch_api}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "ENV_FILE": str(env_path),
+                    "STOCK_LIST": "600519",
+                    "STOCK_LIST_FETCH_API": runtime_fetch_api,
+                },
+                clear=True,
+            ):
+                Config._load_from_env()
+                env_path.write_text(
+                    "\n".join(
+                        [
+                            "STOCK_LIST=600519",
+                            f"STOCK_LIST_FETCH_API={updated_file_fetch_api}",
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                Config.reset_instance()
+                setup_env(override=True)
+                config = Config._load_from_env()
+
+        self.assertEqual(config.stock_list_fetch_api, runtime_fetch_api)
+        self.assertEqual(config.stock_list, ["300750"])
+        self.assertGreaterEqual(mock_urlopen.call_count, 2)
+
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_dotenv_loaded_fetch_api_reloads_from_updated_env_file(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+    ) -> None:
+        initial_fetch_api = "https://initial.example.com/stocks.json"
+        updated_fetch_api = "https://updated.example.com/stocks.json"
+        seen_urls = []
+
+        def fake_urlopen(request, timeout_seconds):
+            seen_urls.append(request.full_url)
+            if request.full_url == updated_fetch_api:
+                return _FakeUrlopenResponse('["300750"]')
+            return _FakeUrlopenResponse('["600519"]')
+
+        mock_urlopen.side_effect = fake_urlopen
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env_path = Path(temp_dir) / ".env"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "STOCK_LIST=600519",
+                        f"STOCK_LIST_FETCH_API={initial_fetch_api}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            with patch.dict(os.environ, {"ENV_FILE": str(env_path)}, clear=True):
+                Config._load_from_env()
+                env_path.write_text(
+                    "\n".join(
+                        [
+                            "STOCK_LIST=600519",
+                            f"STOCK_LIST_FETCH_API={updated_fetch_api}",
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                Config.reset_instance()
+                setup_env(override=True)
+                config = Config._load_from_env()
+
+        self.assertEqual(config.stock_list_fetch_api, updated_fetch_api)
+        self.assertEqual(config.stock_list, ["300750"])
+        self.assertIn(initial_fetch_api, seen_urls)
+        self.assertEqual(seen_urls[-1], updated_fetch_api)
+
     @patch.object(Config, "_parse_litellm_yaml", return_value=[])
     def test_runtime_mutable_keys_use_process_env_when_absent_from_file(
         self,
@@ -406,6 +572,765 @@ class ConfigEnvCompatibilityTestCase(unittest.TestCase):
                 config = Config._load_from_env()
 
         self.assertEqual(config.stock_list, ["600519", "000001"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_json_array_overrides_local_stock_list(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        mock_urlopen.return_value = _FakeUrlopenResponse('["600519", "hk00700", "AAPL"]')
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001",
+                "STOCK_LIST_FETCH_API": "https://example.com/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(config.stock_list, ["600519", "HK00700", "AAPL"])
+        self.assertEqual(config.stock_list_fetch_api, "https://example.com/stocks.json")
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_text_payload_supports_commas_and_newlines(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        mock_urlopen.return_value = _FakeUrlopenResponse("600519,hk00700\nAAPL")
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001",
+                "STOCK_LIST_FETCH_API": "https://example.com/stocks.txt",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(config.stock_list, ["600519", "HK00700", "AAPL"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_numeric_text_payload_supports_single_code(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        mock_urlopen.return_value = _FakeUrlopenResponse("600519")
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001",
+                "STOCK_LIST_FETCH_API": "https://example.com/stocks.txt",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(config.stock_list, ["600519"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_accepts_uppercase_scheme(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        mock_urlopen.return_value = _FakeUrlopenResponse('["600519"]')
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001",
+                "STOCK_LIST_FETCH_API": "HTTPS://example.com/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(config.stock_list, ["600519"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config.urllib.request.build_opener")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_disables_environment_proxy_for_metadata_validation(
+        self,
+        _mock_parse_yaml,
+        mock_build_opener,
+        _mock_setup_env,
+    ) -> None:
+        opener_calls = []
+
+        class FakeOpener:
+            def open(self, request, timeout):
+                opener_calls.append(request.full_url)
+                return _FakeUrlopenResponse('["600519"]')
+
+        captured_handlers = {}
+
+        def fake_build_opener(*handlers):
+            captured_handlers["handlers"] = handlers
+            return FakeOpener()
+
+        mock_build_opener.side_effect = fake_build_opener
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001",
+                "STOCK_LIST_FETCH_API": "https://example.com/stocks.json",
+                "HTTP_PROXY": "http://127.0.0.1:8080",
+                "HTTPS_PROXY": "http://127.0.0.1:8080",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertIn(
+            "https://example.com/stocks.json",
+            opener_calls,
+        )
+        self.assertEqual(config.stock_list, ["600519"])
+        handler_types = [getattr(h, "proxies", None) for h in captured_handlers["handlers"]]
+        self.assertIn({}, handler_types)
+
+    @patch("src.config.urllib.request.build_opener")
+    def test_stock_list_fetch_api_dns_patch_runs_under_shared_lock(
+        self,
+        mock_build_opener,
+    ) -> None:
+        from src import config as config_module
+
+        class RecordingLock:
+            def __init__(self):
+                self.locked = False
+                self.events = []
+
+            def __enter__(self):
+                self.locked = True
+                self.events.append("enter")
+                return self
+
+            def __exit__(self, *_args):
+                self.events.append("exit")
+                self.locked = False
+                return False
+
+        original_getaddrinfo = config_module.socket.getaddrinfo
+        observations = []
+        recording_lock = RecordingLock()
+
+        class FakeOpener:
+            def open(self, _request, timeout):
+                observations.append((recording_lock.locked, config_module.socket.getaddrinfo is original_getaddrinfo))
+                return _FakeUrlopenResponse('["600519"]')
+
+        mock_build_opener.return_value = FakeOpener()
+
+        with patch("src.config._STOCK_LIST_FETCH_DNS_LOCK", recording_lock):
+            response = config_module._open_stock_list_fetch_request(
+                urllib.request.Request("https://example.com/stocks.json"),
+                timeout_seconds=1.0,
+            )
+
+        self.assertEqual(response.read().decode("utf-8"), '["600519"]')
+        self.assertEqual(recording_lock.events, ["enter", "exit"])
+        self.assertEqual(observations, [(True, False)])
+        self.assertIs(config_module.socket.getaddrinfo, original_getaddrinfo)
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request", side_effect=OSError("offline"))
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_failure_falls_back_to_local_stock_list(
+        self,
+        _mock_parse_yaml,
+        _mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "https://example.com/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_incomplete_read_falls_back_to_local_stock_list(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        mock_response = _FakeUrlopenResponse("600519")
+
+        def fake_read(_size: int = -1) -> bytes:
+            raise IncompleteRead(partial=mock_response._payload, expected=1024)
+
+        mock_response.read = fake_read
+
+        mock_urlopen.return_value = mock_response
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "https://example.com/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_malformed_url_falls_back_to_local_stock_list(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "http://[::1",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        mock_urlopen.assert_not_called()
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_malformed_port_falls_back_to_local_stock_list(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        for fetch_api in (
+            "https://example.com:abc/watchlist",
+            "https://example.com:99999/watchlist",
+        ):
+            with self.subTest(fetch_api=fetch_api):
+                mock_urlopen.reset_mock()
+                with patch.dict(
+                    os.environ,
+                    {
+                        "STOCK_LIST": "000001,300750",
+                        "STOCK_LIST_FETCH_API": fetch_api,
+                    },
+                    clear=True,
+                ):
+                    config = Config._load_from_env()
+
+                mock_urlopen.assert_not_called()
+                self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_invalid_charset_falls_back_to_local_stock_list(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        mock_urlopen.return_value = _FakeUrlopenResponse('["600519"]', charset="bad-charset")
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "https://example.com/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_blocks_metadata_endpoint(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "http://169.254.169.254/latest/meta-data",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        mock_urlopen.assert_not_called()
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_blocks_ipv6_metadata_endpoint(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "http://[fd00:ec2::254]/latest/meta-data",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        mock_urlopen.assert_not_called()
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_blocks_hostname_resolving_to_metadata_ip(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        self.mock_getaddrinfo.side_effect = None
+        self.mock_getaddrinfo.return_value = [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("169.254.169.254", 80),
+            )
+        ]
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "https://watchlist.example/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        mock_urlopen.assert_not_called()
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_blocks_hostname_resolving_to_ipv6_metadata_ip(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        self.mock_getaddrinfo.side_effect = None
+        self.mock_getaddrinfo.return_value = [
+            (
+                socket.AF_INET6,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("fd00:ec2::254", 443),
+            )
+        ]
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "https://watchlist.example/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        mock_urlopen.assert_not_called()
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_allows_private_runtime_reachable_ip(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        mock_urlopen.return_value = _FakeUrlopenResponse('["600519"]')
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "http://10.0.0.5/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        mock_urlopen.assert_called_once()
+        self.assertEqual(config.stock_list, ["600519"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_allows_hostname_resolving_to_private_ip(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        self.mock_getaddrinfo.side_effect = None
+        self.mock_getaddrinfo.return_value = [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("10.0.0.5", 80),
+            )
+        ]
+        mock_urlopen.return_value = _FakeUrlopenResponse('["600519"]')
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "http://watchlist.internal/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        mock_urlopen.assert_called_once()
+        self.assertEqual(config.stock_list, ["600519"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config.urllib.request.build_opener")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_blocks_metadata_redirect_before_requesting_target(
+        self,
+        _mock_parse_yaml,
+        mock_build_opener,
+        _mock_setup_env,
+    ) -> None:
+        requested_urls = []
+
+        class FakeOpener:
+            def open(self, request, timeout):
+                requested_urls.append(request.full_url)
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    302,
+                    "Found",
+                    {"Location": "http://169.254.169.254/latest/meta-data"},
+                    None,
+                )
+
+        mock_build_opener.return_value = FakeOpener()
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "https://example.com/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(requested_urls, ["https://example.com/stocks.json"])
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config.urllib.request.build_opener")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_blocks_ipv6_metadata_redirect_before_requesting_target(
+        self,
+        _mock_parse_yaml,
+        mock_build_opener,
+        _mock_setup_env,
+    ) -> None:
+        requested_urls = []
+
+        class FakeOpener:
+            def open(self, request, timeout):
+                requested_urls.append(request.full_url)
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    302,
+                    "Found",
+                    {"Location": "http://[fd00:ec2::254]/latest/meta-data"},
+                    None,
+                )
+
+        mock_build_opener.return_value = FakeOpener()
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "https://example.com/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(requested_urls, ["https://example.com/stocks.json"])
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config.urllib.request.build_opener")
+    @patch("src.config.socket.getaddrinfo")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_blocks_dns_rebind_to_metadata_between_validation_and_request(
+        self,
+        _mock_parse_yaml,
+        mock_getaddrinfo,
+        mock_build_opener,
+        _mock_setup_env,
+    ) -> None:
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            normalized_host = (host or "").strip().lower().rstrip(".")
+            if normalized_host == "watchlist.example":
+                if port is None:
+                    # 预检时允许解析到公网 IP；请求阶段会模拟被 DNS 重绑到元数据地址。
+                    resolved_port = 443
+                    return [
+                        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", resolved_port))
+                    ]
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("169.254.169.254", port)),
+                ]
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", 443 if port is None else port)),
+            ]
+
+        mock_getaddrinfo.side_effect = fake_getaddrinfo
+
+        requested_urls = []
+
+        class FakeOpener:
+            def open(self, request, timeout):
+                requested_urls.append(request.full_url)
+                parsed = urlparse(request.full_url)
+                request_port = parsed.port if parsed.port is not None else 443
+                resolved = socket.getaddrinfo(parsed.hostname, request_port, type=socket.SOCK_STREAM)
+                for item in resolved:
+                    sockaddr = item[4]
+                    if not sockaddr:
+                        continue
+                    if str(sockaddr[0]).split("%", 1)[0] == "169.254.169.254":
+                        raise OSError("metadata ip reached")
+                return _FakeUrlopenResponse('["600519"]')
+
+        mock_build_opener.return_value = FakeOpener()
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "https://watchlist.example/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(requested_urls, ["https://watchlist.example/stocks.json"])
+        self.assertEqual(config.stock_list, ["600519"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config.urllib.request.build_opener")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_stock_list_fetch_api_follows_safe_redirect(
+        self,
+        _mock_parse_yaml,
+        mock_build_opener,
+        _mock_setup_env,
+    ) -> None:
+        requested_urls = []
+
+        class FakeOpener:
+            def open(self, request, timeout):
+                requested_urls.append(request.full_url)
+                if len(requested_urls) == 1:
+                    raise urllib.error.HTTPError(
+                        request.full_url,
+                        302,
+                        "Found",
+                        {"Location": "https://cdn.example.com/stocks.json"},
+                        None,
+                    )
+                return _FakeUrlopenResponse('["600519"]', final_url=request.full_url)
+
+        mock_build_opener.return_value = FakeOpener()
+
+        with patch.dict(
+            os.environ,
+            {
+                "STOCK_LIST": "000001,300750",
+                "STOCK_LIST_FETCH_API": "https://example.com/stocks.json",
+            },
+            clear=True,
+        ):
+            config = Config._load_from_env()
+
+        self.assertEqual(
+            requested_urls,
+            [
+                "https://example.com/stocks.json",
+                "https://cdn.example.com/stocks.json",
+            ],
+        )
+        self.assertEqual(config.stock_list, ["600519"])
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_refresh_stock_list_uses_stock_list_fetch_api(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        mock_urlopen.return_value = _FakeUrlopenResponse('{"stocks": ["300750", "TSLA"]}')
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env_path = Path(temp_dir) / ".env"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "STOCK_LIST=600519",
+                        "STOCK_LIST_FETCH_API=https://example.com/stocks.json",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            config = Config(stock_list=["600519"])
+
+            with patch.dict(os.environ, {"ENV_FILE": str(env_path)}, clear=True):
+                config.refresh_stock_list()
+
+        self.assertEqual(config.stock_list, ["300750", "TSLA"])
+        self.assertEqual(config.stock_list_fetch_api, "https://example.com/stocks.json")
+
+    @patch("src.config.setup_env")
+    @patch("src.config._open_stock_list_fetch_request")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_refresh_stock_list_incomplete_read_falls_back_to_local_stock_list(
+        self,
+        _mock_parse_yaml,
+        mock_urlopen,
+        _mock_setup_env,
+    ) -> None:
+        mock_response = _FakeUrlopenResponse("600519")
+
+        def fake_read(_size: int = -1) -> bytes:
+            raise IncompleteRead(partial=mock_response._payload, expected=1024)
+
+        mock_response.read = fake_read
+        mock_urlopen.return_value = mock_response
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env_path = Path(temp_dir) / ".env"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "STOCK_LIST=000001,300750",
+                        "STOCK_LIST_FETCH_API=https://example.com/stocks.json",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            config = Config(stock_list=["600519"])
+
+            with patch.dict(os.environ, {"ENV_FILE": str(env_path)}, clear=True):
+                config.refresh_stock_list()
+
+        self.assertEqual(config.stock_list, ["000001", "300750"])
+        self.assertEqual(config.stock_list_fetch_api, "https://example.com/stocks.json")
+
+    @patch("src.config._open_stock_list_fetch_request")
+    def test_refresh_stock_list_preserves_runtime_fetch_api_override(
+        self,
+        mock_urlopen,
+    ) -> None:
+        def fake_urlopen(request, timeout_seconds):
+            self.assertEqual(request.full_url, "https://runtime.example.com/stocks.json")
+            return _FakeUrlopenResponse('["300750"]')
+
+        mock_urlopen.side_effect = fake_urlopen
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env_path = Path(temp_dir) / ".env"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "STOCK_LIST=600519",
+                        "STOCK_LIST_FETCH_API=https://file.example.com/stocks.json",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            config = Config(stock_list=["600519"])
+
+            with patch.dict(
+                os.environ,
+                {
+                    "ENV_FILE": str(env_path),
+                    "STOCK_LIST_FETCH_API": "https://runtime.example.com/stocks.json",
+                },
+                clear=True,
+            ):
+                Config._capture_bootstrap_runtime_env_overrides()
+                config.refresh_stock_list()
+
+        self.assertEqual(config.stock_list, ["300750"])
+        self.assertEqual(config.stock_list_fetch_api, "https://runtime.example.com/stocks.json")
 
     def test_parse_report_language_accepts_known_alias_without_warning(self) -> None:
         with self.assertNoLogs("src.config", level="WARNING"):
